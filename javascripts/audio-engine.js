@@ -1,18 +1,19 @@
 class AmpulaAudio {
   constructor(voices) {
     this.voices=voices;
+    this.sources=new Set();
     this.levels=voices.map(voice=>voice.level);
     this.pans=voices.map(voice=>voice.pan);
     this.muted=voices.map(()=>false);
     this.depth=24;
   }
   async unlock() {
-    if (!this.ctx) this.build();
+    if (!this.ctx || this.ctx.state==='closed') this.build();
     if (this.ctx.state!=='running') await this.ctx.resume();
     return this.ctx.state==='running';
   }
-  build() {
-    const ctx=this.ctx=new (window.AudioContext||window.webkitAudioContext)();
+  build(context) {
+    const ctx=this.ctx=context || new (window.AudioContext||window.webkitAudioContext)();
     this.master=ctx.createGain();
     this.master.gain.value=.78;
     const limiter=this.output=ctx.createDynamicsCompressor();
@@ -29,7 +30,7 @@ class AmpulaAudio {
       input.connect(water);water.connect(sum);water.connect(send).connect(echo);echo.connect(sum);echo.connect(feedback).connect(echo);
       sum.connect(gain).connect(pan).connect(this.master);pan.pan.value=this.pans[i];
       gain.gain.value=this.muted[i]?0:this.levels[i]/100;
-      return {input,water,send,gain,pan};
+      return {input,water,send,gain,pan,echo,feedback,sum};
     });
     this.setDepth(this.depth);
   }
@@ -55,16 +56,52 @@ class AmpulaAudio {
     env.gain.exponentialRampToValueAtTime(amp,start+attack);
     env.gain.exponentialRampToValueAtTime(.0001,start+duration);
     source.connect(env).connect(channel);
-    source.onended=()=>{source.disconnect();env.disconnect()};
+    const entry={source,env,when};
+    this.sources.add(entry);
+    source.onended=()=>{this.sources.delete(entry);source.disconnect();env.disconnect()};
     source.start(when);source.stop(start+duration+.01);
+  }
+  stop() {
+    if(!this.ctx || !this.channels)return;
+    const t=this.ctx.currentTime;
+    this.stopped=true;
+    const master=this.master.gain;
+    master.cancelScheduledValues(t);
+    master.setValueAtTime(master.value,t);
+    master.linearRampToValueAtTime(0,t+.014);
+    for(const {source,env,when} of this.sources) {
+      // Cancel the look-ahead too. A short ramp avoids a hard cut on active notes.
+      if(when>t) source.stop(t);
+      else {
+        const gain=env.gain, v=gain.value;
+        gain.cancelScheduledValues(t);
+        gain.setValueAtTime(v,t);
+        gain.linearRampToValueAtTime(0,t+.012);
+        source.stop(t+.014);
+      }
+    }
+    // Clear the old delay tails without reusing the disconnected buses.
+    this.channels.forEach(c=>{ c.send.disconnect(); c.feedback.disconnect(); c.echo.disconnect(); });
+    this.channels.forEach((c,i)=>{
+      c.echo=this.ctx.createDelay(1);
+      c.echo.delayTime.value=[.355,.255,.46,.185][i];
+      c.send.connect(c.echo);c.echo.connect(c.sum);c.echo.connect(c.feedback).connect(c.echo);
+    });
   }
   osc(type,freq) {
     const source=this.ctx.createOscillator();source.type=type;source.frequency.value=freq;return source;
   }
   trigger(i,notes,when,velocity=1) {
     if (velocity<=0) return;
+    if(this.stopped){
+      const master=this.master.gain, t=this.ctx.currentTime;
+      master.cancelScheduledValues(t);
+      master.setValueAtTime(master.value,t);
+      master.linearRampToValueAtTime(.78,t+.005);
+      this.stopped=false;
+    }
     const channel=this.channels[i].input;
-    const frequency=n=>440*2**((n-69)/12);
+    const frequency=Atlas.midiHz;
     for(const n of notes){
       const hz=frequency(n);
       if(i===0){

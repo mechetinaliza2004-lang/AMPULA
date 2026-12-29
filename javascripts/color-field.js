@@ -1,6 +1,7 @@
 // The map samples the four post-effect audio buses as the notes decay.
 function mountField(field) {
   const plot=field.parentElement, ctx=field.getContext('2d',{alpha:false});
+  if(!ctx)return;
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
   const paint=session.paint, dyes=Atlas.dyes;
   let frame=0, lastTime=0, phase=0, image, xSines, ySines;
@@ -27,8 +28,8 @@ function mountField(field) {
   const decays=Array.from({length:769},(_,i)=>Math.exp(-i/96));
   function resize() {
     const rect=plot.getBoundingClientRect();
-    field.width=Math.max(120,Math.min(490,Math.round(rect.width*.52)));
-    field.height=Math.max(110,Math.min(356,Math.round(rect.height*.52)));
+    field.width=Math.max(120,Math.min(400,Math.round(rect.width*.48)));
+    field.height=Math.max(110,Math.min(236,Math.round(rect.height*.48)));
     image=ctx.createImageData(field.width,field.height);
     xSines=new Float32Array(field.width*2); ySines=new Float32Array(field.height*2);
   }
@@ -44,12 +45,13 @@ function mountField(field) {
       p.power+=(target-p.power)*(1-Math.exp(-dt/(target > p.power ? .038 : .68)));
     }
   }
-  function render(now) {
+  function render(now,force=false) {
     frame=requestAnimationFrame(render);
-    if (now-lastTime<1000/(reduced.matches?15:30)) return;
+    if (!force && now-lastTime<1000/(reduced.matches?15:30)) return;
     const dt=Math.min(.12,(now-lastTime)/1000);
     lastTime=now; listen(dt);
     if (!reduced.matches) phase+=dt*.43;
+    const design=document.documentElement.dataset.design;
     const t=phase, w=field.width,h=field.height, pixels=image.data;
     const active=paint.map((p,i)=>({...p,i})).filter(p=>p.power>.012);
     const accent=active.map(p=>dyes[p.i].map((v,c)=>Math.max(0,Math.min(255,v+p.pitch*[24,-28,34][c]))));
@@ -67,13 +69,17 @@ function mountField(field) {
         const u=x/(w-1), dx=xSines[x], dy=ySines[y];
         let sx=u+.056*dy+.027*xSines[w+x]*ySines[h+y];
         let sy=v+.058*dx+.031*xSines[w+x]*dy;
+        // Different crops of the original atlas; energy is always sampled at the actual note.
+        if(design==='B'){sx=u*.82+.02+.08*dy;sy=.11+.65*v+.22*Math.sin(5.3*u-.55*t);}
+        if(design==='C'){sx=.92-.85*u+.052*dy;sy=.15+.74*v+.105*dx;}
+        if(design==='D'){sx=.17+.66*v+.06*dx;sy=.96-.9*u+.05*dy+.075*Math.cos(v*5-.8*t);}
         let red=0,green=0,blue=0,weight=0;
         for(let j=0;j<active.length;j++){
           const p=active[j], ax=u-p.x, ay=v-p.y;
           const radius=Math.min(768,Math.round(96*(ax*ax*16+ay*ay*14)));
           const strength=decays[radius]*p.power;
           sx-=strength*ax*.89; sy-=strength*ay*.89;
-          const pigment=strength*.89;
+          const pigment=strength*1.1;
           weight+=pigment; red+=pigment*accent[j][0]; green+=pigment*accent[j][1]; blue+=pigment*accent[j][2];
         }
         sx=Math.max(0,Math.min(side-1.001,sx*(side-1))); sy=Math.max(0,Math.min(side-1.001,sy*(side-1)));
@@ -85,19 +91,27 @@ function mountField(field) {
         pixels[out]=(lut[k]*a+lut[k+3]*b+lut[bottom]*c+lut[bottom+3]*d)*(1-ink)+red*mix;
         pixels[out+1]=(lut[k+1]*a+lut[k+4]*b+lut[bottom+1]*c+lut[bottom+4]*d)*(1-ink)+green*mix;
         pixels[out+2]=(lut[k+2]*a+lut[k+5]*b+lut[bottom+2]*c+lut[bottom+5]*d)*(1-ink)+blue*mix;
+        // Quiet the paper at rest, restore richer pigment as the signal rises.
+        const chroma=(design==='A' ? .56 : design==='B' ? .48 : design==='C' ? .50 : .55)+.30*ink;
+        const light=.22*pixels[out]+.65*pixels[out+1]+.13*pixels[out+2];
+        const white=.34*light+.66*249;
+        for(let channel=0;channel<3;channel++)pixels[out+channel]=pixels[out+channel]*chroma+white*(1-chroma);
         pixels[out+3]=255;
       }
     }
     ctx.putImageData(image,0,0);
   }
 
-  const observer=new ResizeObserver(resize); observer.observe(plot);
+  // Paint immediately, even in a hidden or throttled embedded preview.
+  const observer=new ResizeObserver(()=>{
+    cancelAnimationFrame(frame);resize();render(performance.now(),true);
+  });observer.observe(plot);
   function visibility() {
     cancelAnimationFrame(frame);
     if (!document.hidden) { lastTime=performance.now(); frame=requestAnimationFrame(render); }
   }
   document.addEventListener('visibilitychange',visibility);
-  resize(); render(performance.now());
+  resize(); render(performance.now(),true);
   return () => { observer.disconnect(); cancelAnimationFrame(frame); document.removeEventListener('visibilitychange',visibility); };
 }
 
